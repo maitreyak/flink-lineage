@@ -17,7 +17,16 @@ import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.filesystem.bucketassigners.DateTimeBucketAssigner;
 import org.apache.flink.streaming.api.functions.sink.filesystem.rollingpolicies.OnCheckpointRollingPolicy;
+import org.apache.flink.table.data.RowData;
 import org.apache.flink.util.Collector;
+
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.flink.TableLoader;
+import org.apache.iceberg.flink.sink.WriteAheadIcebergSinkBuilder;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
@@ -45,6 +54,12 @@ public class LineageJob {
             "WRITE_AHEAD_COMMIT_LOG_PATH", "s3://flink-data/write-ahead-commit-log");
     private static final String DROPPED_PATH = System.getenv().getOrDefault(
             "DROPPED_PATH", "s3://flink-data/dropped");
+    private static final String ICEBERG_WAREHOUSE_PATH = System.getenv().getOrDefault(
+            "ICEBERG_WAREHOUSE_PATH", "s3://flink-data/iceberg-warehouse");
+    private static final String ICEBERG_DATABASE = System.getenv().getOrDefault(
+            "ICEBERG_DATABASE", "lineage_db");
+    private static final String ICEBERG_TABLE_NAME = System.getenv().getOrDefault(
+            "ICEBERG_TABLE_NAME", "dropped_events");
     private static final String KAFKA_GROUP_ID = System.getenv().getOrDefault(
             "KAFKA_GROUP_ID", "flink-lineage-consumer");
     private static final String KAFKA_SECURITY_PROTOCOL = System.getenv().getOrDefault(
@@ -94,21 +109,35 @@ public class LineageJob {
                 new WriteAheadCommitLogFileSink<>(fileSink, WRITE_AHEAD_COMMIT_LOG_PATH);
         enrichedStream.sinkTo(walSink).uid("ParquetFileSink");
 
-        // Dropped records sink: same Parquet format + partitioning as main sink
+        // Dropped records sink: Iceberg table with write-ahead commit log
         DataStream<GenericRecord> droppedStream =
                 enrichedStream.getSideOutput(EnrichFunction.DROPPED_TAG);
 
-        FileSink<GenericRecord> droppedFileSink = FileSink
-                .forBulkFormat(
-                        new Path(DROPPED_PATH),
-                        AvroParquetWriters.forGenericRecord(AvroSchema.ENRICHED_EVENT_SCHEMA))
-                .withBucketAssigner(new DateTimeBucketAssigner<>("'year='yyyy'/month='MM'/day='dd'/hour='HH", ZoneOffset.UTC))
-                .withRollingPolicy(OnCheckpointRollingPolicy.build())
-                .build();
+        // Create or load the Iceberg table
+        Table icebergTable = IcebergTableSetup.createOrLoadTable(
+                ICEBERG_WAREHOUSE_PATH, ICEBERG_DATABASE, ICEBERG_TABLE_NAME);
 
-        WriteAheadCommitLogFileSink<GenericRecord> droppedWalSink =
-                new WriteAheadCommitLogFileSink<>(droppedFileSink, WRITE_AHEAD_COMMIT_LOG_PATH, "-Dropped");
-        droppedStream.sinkTo(droppedWalSink).uid("DroppedRecordsSink");
+        TableLoader tableLoader = TableLoader.fromCatalog(
+                org.apache.iceberg.flink.CatalogLoader.hadoop(
+                        "lineage_catalog",
+                        IcebergTableSetup.buildHadoopConf(),
+                        java.util.Collections.singletonMap("warehouse", ICEBERG_WAREHOUSE_PATH)),
+                TableIdentifier.of(Namespace.of(ICEBERG_DATABASE), ICEBERG_TABLE_NAME));
+
+        // Convert GenericRecord → RowData for Iceberg
+        DataStream<RowData> droppedRowDataStream = droppedStream
+                .map(new GenericRecordToRowDataMapFunction())
+                .returns(TypeInformation.of(RowData.class))
+                .uid("DroppedRecordsToRowData");
+
+        // Iceberg sink with WAL: writer → WAL operator → committer
+        WriteAheadIcebergSinkBuilder.build(
+                droppedRowDataStream,
+                tableLoader,
+                icebergTable,
+                WRITE_AHEAD_COMMIT_LOG_PATH,
+                "dropped",
+                env.getParallelism());
 
         env.execute("Kafka-to-S3 Lineage Pipeline");
     }

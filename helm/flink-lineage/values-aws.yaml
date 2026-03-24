@@ -37,6 +37,7 @@ flink:
     OUTPUT_PATH: "s3://flink-data-outputs/output"
     WRITE_AHEAD_COMMIT_LOG_PATH: "s3://flink-commit-log/write-ahead-commit-log"
     DROPPED_PATH: "s3://flink-data-outputs/dropped"
+    ICEBERG_WAREHOUSE_PATH: "s3://flink-data-outputs/iceberg-warehouse"
 
   s3Configuration:
     s3.path-style-access: "false"
