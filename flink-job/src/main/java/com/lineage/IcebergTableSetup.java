@@ -44,18 +44,26 @@ public final class IcebergTableSetup {
         conf.set("fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
         conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
 
-        // MinIO / S3 endpoint
-        String endpoint = System.getenv().getOrDefault("S3_ENDPOINT", "http://minio:9000");
-        conf.set("fs.s3a.endpoint", endpoint);
+        boolean isAws = System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != null
+                || System.getenv("S3_ENDPOINT") == null
+                   && System.getenv("AWS_ACCESS_KEY_ID") == null;
 
-        // Credentials
-        String accessKey = System.getenv().getOrDefault("AWS_ACCESS_KEY_ID", "minioadmin");
-        String secretKey = System.getenv().getOrDefault("AWS_SECRET_ACCESS_KEY", "minioadmin");
-        conf.set("fs.s3a.access.key", accessKey);
-        conf.set("fs.s3a.secret.key", secretKey);
+        if (isAws) {
+            // EKS with IRSA: use web identity token credentials
+            conf.set("fs.s3a.aws.credentials.provider",
+                    "com.amazonaws.auth.WebIdentityTokenCredentialsProvider");
+        } else {
+            // Local / Docker Compose: MinIO
+            String endpoint = System.getenv().getOrDefault("S3_ENDPOINT", "http://minio:9000");
+            conf.set("fs.s3a.endpoint", endpoint);
 
-        // Path-style access (required for MinIO, harmless for real S3)
-        conf.set("fs.s3a.path.style.access", "true");
+            String accessKey = System.getenv().getOrDefault("AWS_ACCESS_KEY_ID", "minioadmin");
+            String secretKey = System.getenv().getOrDefault("AWS_SECRET_ACCESS_KEY", "minioadmin");
+            conf.set("fs.s3a.access.key", accessKey);
+            conf.set("fs.s3a.secret.key", secretKey);
+
+            conf.set("fs.s3a.path.style.access", "true");
+        }
 
         return conf;
     }
