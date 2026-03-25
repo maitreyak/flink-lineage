@@ -1,18 +1,25 @@
 package com.lineage;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.aws.glue.GlueCatalog;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.HashMap;
+import java.util.Map;
+
 /**
- * Creates or loads an Iceberg table using a HadoopCatalog backed by S3.
+ * Creates or loads an Iceberg table.
+ * Uses AWS Glue Catalog on AWS (EKS/IRSA) and HadoopCatalog locally (Docker Compose).
  */
 public final class IcebergTableSetup {
 
@@ -32,28 +39,26 @@ public final class IcebergTableSetup {
             .identity("kafka_partition")
             .build();
 
+    public static boolean isAwsEnvironment() {
+        return System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != null
+                || System.getenv("S3_ENDPOINT") == null
+                   && System.getenv("AWS_ACCESS_KEY_ID") == null;
+    }
+
     /**
-     * Build a Hadoop {@link Configuration} that works with S3 (or MinIO via S3A).
-     * Reads S3 endpoint and credentials from environment variables when present,
-     * falling back to defaults suitable for the local Docker Compose environment.
+     * Build a Hadoop {@link Configuration} for S3 access.
+     * AWS uses IRSA web identity; local uses MinIO static credentials.
      */
     public static Configuration buildHadoopConf() {
         Configuration conf = new Configuration();
 
-        // Use S3A filesystem for s3:// and s3a:// schemes
         conf.set("fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
         conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
 
-        boolean isAws = System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != null
-                || System.getenv("S3_ENDPOINT") == null
-                   && System.getenv("AWS_ACCESS_KEY_ID") == null;
-
-        if (isAws) {
-            // EKS with IRSA: use web identity token credentials
+        if (isAwsEnvironment()) {
             conf.set("fs.s3a.aws.credentials.provider",
                     "com.amazonaws.auth.WebIdentityTokenCredentialsProvider");
         } else {
-            // Local / Docker Compose: MinIO
             String endpoint = System.getenv().getOrDefault("S3_ENDPOINT", "http://minio:9000");
             conf.set("fs.s3a.endpoint", endpoint);
 
@@ -68,11 +73,80 @@ public final class IcebergTableSetup {
         return conf;
     }
 
-    public static Table createOrLoadTable(String warehousePath, String database, String tableName) {
-        Configuration conf = buildHadoopConf();
-        HadoopCatalog catalog = new HadoopCatalog(conf, warehousePath);
+    /**
+     * Build catalog properties for the Iceberg catalog.
+     * AWS uses Glue; local uses Hadoop.
+     */
+    public static Map<String, String> buildCatalogProperties(String warehousePath) {
+        Map<String, String> props = new HashMap<>();
+        props.put(CatalogProperties.WAREHOUSE_LOCATION, warehousePath);
 
-        TableIdentifier tableId = TableIdentifier.of(Namespace.of(database), tableName);
+        if (isAwsEnvironment()) {
+            props.put(CatalogProperties.CATALOG_IMPL, GlueCatalog.class.getName());
+            props.put("io-impl", "org.apache.iceberg.aws.s3.S3FileIO");
+        }
+
+        return props;
+    }
+
+    public static Catalog buildCatalog(String warehousePath) {
+        if (isAwsEnvironment()) {
+            LOG.info("Using AWS Glue Catalog");
+            GlueCatalog catalog = new GlueCatalog();
+            catalog.initialize("glue", buildCatalogProperties(warehousePath));
+            return catalog;
+        } else {
+            LOG.info("Using Hadoop Catalog (local)");
+            Configuration conf = buildHadoopConf();
+            return new HadoopCatalog(conf, warehousePath);
+        }
+    }
+
+    public static Table createOrLoadTable(String warehousePath, String database, String tableName) {
+        Catalog catalog = buildCatalog(warehousePath);
+
+        // Ensure the namespace (database) exists
+        Namespace ns = Namespace.of(database);
+        if (catalog instanceof org.apache.iceberg.catalog.SupportsNamespaces) {
+            org.apache.iceberg.catalog.SupportsNamespaces nsCatalog =
+                    (org.apache.iceberg.catalog.SupportsNamespaces) catalog;
+            try {
+                nsCatalog.loadNamespaceMetadata(ns);
+            } catch (org.apache.iceberg.exceptions.NoSuchNamespaceException e) {
+                LOG.info("Creating namespace {}", ns);
+                Map<String, String> nsProps = new HashMap<>();
+                nsProps.put("location", warehousePath + "/" + database + ".db");
+                nsCatalog.createNamespace(ns, nsProps);
+            }
+        }
+
+        // For Glue: grant IAM_ALLOWED_PRINCIPALS access so the table is visible to all IAM roles
+        if (isAwsEnvironment()) {
+            try {
+                software.amazon.awssdk.services.glue.GlueClient glueClient =
+                        software.amazon.awssdk.services.glue.GlueClient.create();
+                software.amazon.awssdk.services.glue.model.GetDatabaseResponse dbResp =
+                        glueClient.getDatabase(b -> b.name(database));
+                software.amazon.awssdk.services.glue.model.DatabaseInput dbInput =
+                        software.amazon.awssdk.services.glue.model.DatabaseInput.builder()
+                                .name(database)
+                                .locationUri(dbResp.database().locationUri())
+                                .createTableDefaultPermissions(
+                                        software.amazon.awssdk.services.glue.model.PrincipalPermissions.builder()
+                                                .principal(software.amazon.awssdk.services.glue.model.DataLakePrincipal.builder()
+                                                        .dataLakePrincipalIdentifier("IAM_ALLOWED_PRINCIPALS")
+                                                        .build())
+                                                .permissions(software.amazon.awssdk.services.glue.model.Permission.ALL)
+                                                .build())
+                                .build();
+                glueClient.updateDatabase(b -> b.name(database).databaseInput(dbInput));
+                LOG.info("Updated Glue database {} with IAM_ALLOWED_PRINCIPALS permissions", database);
+            } catch (Exception e) {
+                LOG.warn("Could not update Glue database permissions: {}", e.getMessage());
+            }
+        }
+
+        TableIdentifier tableId = TableIdentifier.of(ns, tableName);
 
         if (!catalog.tableExists(tableId)) {
             LOG.info("Creating Iceberg table {}", tableId);

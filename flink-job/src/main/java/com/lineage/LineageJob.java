@@ -20,13 +20,11 @@ import org.apache.flink.streaming.api.functions.sink.filesystem.rollingpolicies.
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.util.Collector;
 
-import org.apache.hadoop.conf.Configuration;
-import org.apache.iceberg.Table;
 import org.apache.iceberg.flink.TableLoader;
-import org.apache.iceberg.flink.sink.WriteAheadIcebergSinkBuilder;
+import org.apache.iceberg.flink.sink.IcebergSink;
+import org.apache.iceberg.flink.sink.WriteAheadCommitLogIcebergSink;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.Namespace;
-import org.apache.iceberg.hadoop.HadoopCatalog;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
@@ -113,15 +111,26 @@ public class LineageJob {
         DataStream<GenericRecord> droppedStream =
                 enrichedStream.getSideOutput(EnrichFunction.DROPPED_TAG);
 
-        // Create or load the Iceberg table
-        Table icebergTable = IcebergTableSetup.createOrLoadTable(
+        // Ensure the Iceberg table exists
+        IcebergTableSetup.createOrLoadTable(
                 ICEBERG_WAREHOUSE_PATH, ICEBERG_DATABASE, ICEBERG_TABLE_NAME);
 
+        org.apache.iceberg.flink.CatalogLoader catalogLoader;
+        if (IcebergTableSetup.isAwsEnvironment()) {
+            catalogLoader = org.apache.iceberg.flink.CatalogLoader.custom(
+                    "glue",
+                    IcebergTableSetup.buildCatalogProperties(ICEBERG_WAREHOUSE_PATH),
+                    IcebergTableSetup.buildHadoopConf(),
+                    org.apache.iceberg.aws.glue.GlueCatalog.class.getName());
+        } else {
+            catalogLoader = org.apache.iceberg.flink.CatalogLoader.hadoop(
+                    "lineage_catalog",
+                    IcebergTableSetup.buildHadoopConf(),
+                    java.util.Collections.singletonMap("warehouse", ICEBERG_WAREHOUSE_PATH));
+        }
+
         TableLoader tableLoader = TableLoader.fromCatalog(
-                org.apache.iceberg.flink.CatalogLoader.hadoop(
-                        "lineage_catalog",
-                        IcebergTableSetup.buildHadoopConf(),
-                        java.util.Collections.singletonMap("warehouse", ICEBERG_WAREHOUSE_PATH)),
+                catalogLoader,
                 TableIdentifier.of(Namespace.of(ICEBERG_DATABASE), ICEBERG_TABLE_NAME));
 
         // Convert GenericRecord → RowData for Iceberg
@@ -130,14 +139,12 @@ public class LineageJob {
                 .returns(TypeInformation.of(RowData.class))
                 .uid("DroppedRecordsToRowData");
 
-        // Iceberg sink with WAL: writer → WAL operator → committer
-        WriteAheadIcebergSinkBuilder.build(
-                droppedRowDataStream,
-                tableLoader,
-                icebergTable,
+        // Iceberg sink with WAL (same sinkTo pattern as FileSink)
+        WriteAheadCommitLogIcebergSink droppedWalSink = WriteAheadCommitLogIcebergSink.create(
+                IcebergSink.forRowData(droppedRowDataStream).tableLoader(tableLoader),
                 WRITE_AHEAD_COMMIT_LOG_PATH,
-                "dropped",
-                env.getParallelism());
+                "dropped");
+        droppedRowDataStream.sinkTo(droppedWalSink).uid("DroppedIcebergSink");
 
         env.execute("Kafka-to-S3 Lineage Pipeline");
     }

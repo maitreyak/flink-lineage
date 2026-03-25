@@ -2,12 +2,13 @@ package com.lineage;
 
 import org.apache.flink.core.fs.FileSystem;
 import org.apache.flink.core.fs.Path;
+import org.apache.flink.streaming.api.connector.sink2.CommittableMessage;
+import org.apache.flink.streaming.api.connector.sink2.CommittableWithLineage;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 
 import org.apache.iceberg.DataFile;
-import org.apache.iceberg.flink.sink.FlinkWriteResult;
 import org.apache.iceberg.io.WriteResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,19 +21,17 @@ import java.time.ZonedDateTime;
 import java.util.UUID;
 
 /**
- * Operator that intercepts Iceberg {@link FlinkWriteResult} objects flowing
- * between the IcebergStreamWriter and IcebergFilesCommitter, extracts data
- * file paths, and writes them as CSV entries to the write-ahead commit log.
+ * Operator that intercepts Iceberg {@link WriteResult} committable messages
+ * in the pre-commit topology, extracts data file paths, and writes them as
+ * CSV entries to the write-ahead commit log.
  *
- * <p>{@link FlinkWriteResult} already carries the checkpoint ID, so no
- * buffering is needed — WAL entries are written eagerly in
- * {@code processElement()}, matching the FileSink WAL semantics.
- *
- * <p>All FlinkWriteResult objects are forwarded unchanged to the committer.
+ * <p>Mirrors the pattern of {@link WriteAheadCommitLogOperator} for the FileSink.
+ * All committable messages are forwarded unchanged.
  */
 public class WriteAheadCommitLogIcebergOperator
-        extends AbstractStreamOperator<FlinkWriteResult>
-        implements OneInputStreamOperator<FlinkWriteResult, FlinkWriteResult> {
+        extends AbstractStreamOperator<CommittableMessage<WriteResult>>
+        implements OneInputStreamOperator<CommittableMessage<WriteResult>,
+                                          CommittableMessage<WriteResult>> {
 
     private static final long serialVersionUID = 1L;
     private static final Logger LOG = LoggerFactory.getLogger(WriteAheadCommitLogIcebergOperator.class);
@@ -54,16 +53,22 @@ public class WriteAheadCommitLogIcebergOperator
     }
 
     @Override
-    public void processElement(StreamRecord<FlinkWriteResult> element) throws Exception {
-        FlinkWriteResult flinkResult = element.getValue();
-        long checkpointId = flinkResult.checkpointId();
-        WriteResult writeResult = flinkResult.writeResult();
-        long commitTimestamp = System.currentTimeMillis();
+    @SuppressWarnings("unchecked")
+    public void processElement(StreamRecord<CommittableMessage<WriteResult>> element) throws Exception {
+        CommittableMessage<WriteResult> message = element.getValue();
 
-        for (DataFile dataFile : writeResult.dataFiles()) {
-            String path = dataFile.path().toString();
-            writeCsv(checkpointId, path, commitTimestamp);
-            LOG.info("Wrote WAL entry: checkpoint={} path={}", checkpointId, path);
+        if (message instanceof CommittableWithLineage) {
+            CommittableWithLineage<WriteResult> cwl =
+                    (CommittableWithLineage<WriteResult>) message;
+            WriteResult writeResult = cwl.getCommittable();
+            long checkpointId = cwl.getCheckpointIdOrEOI();
+            long commitTimestamp = System.currentTimeMillis();
+
+            for (DataFile dataFile : writeResult.dataFiles()) {
+                String path = dataFile.path().toString();
+                writeCsv(checkpointId, path, commitTimestamp);
+                LOG.info("Wrote WAL entry: checkpoint={} path={}", checkpointId, path);
+            }
         }
 
         output.collect(element);
