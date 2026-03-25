@@ -109,8 +109,7 @@ public class WriteAheadCommitLogIcebergSink
                 .transform(
                         "WriteAheadCommitLog-Iceberg",
                         writeResults.getType(),
-                        new WriteAheadCommitLogIcebergOperator(commitLogBasePath, filePrefix))
-                .setParallelism(writeResults.getParallelism());
+                        new WriteAheadCommitLogIcebergOperator(commitLogBasePath, filePrefix));
 
         return delegate.addPreCommitTopology(walStream);
     }

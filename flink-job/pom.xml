@@ -16,7 +16,7 @@
         <flink.version>1.19.2</flink.version>
         <avro.version>1.11.3</avro.version>
         <parquet.version>1.13.1</parquet.version>
-        <iceberg.version>1.7.1</iceberg.version>
+        <iceberg.version>1.9.1</iceberg.version>
     </properties>
 
     <dependencies>
